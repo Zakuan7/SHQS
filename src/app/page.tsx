@@ -1,6 +1,7 @@
 'use client';
 
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { Language, translations } from '@/lib/i18n';
 import DoorQrScanner from '@/components/DoorQrScanner';
@@ -42,6 +43,40 @@ function PatientCheckInContent() {
   const [holdSecsLeft, setHoldSecsLeft] = useState<number>(0);
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(false);
   const [wsStatus, setWsStatus] = useState<'CONNECTING' | 'LIVE' | 'OFFLINE'>('CONNECTING');
+  
+  const searchParams = useSearchParams();
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  // Caregiver / Proxy Direct Token Access (?token=<UUIDv4>)
+  useEffect(() => {
+    const sharedToken = searchParams.get('token');
+    if (sharedToken && !visitToken) {
+      setVerifiedSlot('PROXY_SESSION');
+      setVisitToken(sharedToken);
+    }
+  }, [searchParams, visitToken]);
+
+  const handleShareCaregiverLink = async () => {
+    if (!visitToken) return;
+    const shareUrl = `${window.location.origin}/?token=${visitToken}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: 'SHQS Live Queue Tracker',
+          text: `${t.ticketHeading}: ${liveData?.ticket_no ?? ''}`,
+          url: shareUrl,
+        });
+      } else {
+        await navigator.clipboard.writeText(shareUrl);
+        setCopiedShare(true);
+        setTimeout(() => setCopiedShare(false), 3000);
+      }
+    } catch {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedShare(true);
+      setTimeout(() => setCopiedShare(false), 3000);
+    }
+  };
 
   const lastAlertKeyRef = useRef<string>('');
   const t = translations[lang];
@@ -583,6 +618,14 @@ function PatientCheckInContent() {
                     </a>
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handleShareCaregiverLink}
+                  className="w-full font-bold py-2.5 rounded-xl text-xs border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[#0F2C59] transition"
+                >
+                  {copiedShare ? `✓ ${t.shareCopiedToast}` : `🔗 ${t.shareCaregiverBtn}`}
+                </button>
 
                 <button
                   type="button"
