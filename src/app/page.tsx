@@ -115,26 +115,19 @@ function PatientCheckInContent() {
     [t.avalancheBannerText, t.turnNearBannerText, triggerSystemAlert]
   );
 
-  useEffect(() => {
+    useEffect(() => {
     if (!visitToken) return;
     setWsStatus('CONNECTING');
     fetchLiveEwt(visitToken);
 
     const channel = supabase
-      .channel(`patient-live-${visitToken}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
-        fetchLiveEwt(visitToken);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'counters' }, () => {
-        fetchLiveEwt(visitToken);
-      })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'audit_logs' }, () => {
-        fetchLiveEwt(visitToken);
-      })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'patient_visits' }, () => {
-        fetchLiveEwt(visitToken);
+      .channel('shqs-global-broadcast', {
+        config: { broadcast: { self: true } },
       })
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'queue_pulse' }, () => {
+        fetchLiveEwt(visitToken);
+      })
+      .on('broadcast', { event: 'queue_updated' }, () => {
         fetchLiveEwt(visitToken);
       })
       .subscribe((status) => {
@@ -146,7 +139,11 @@ function PatientCheckInContent() {
         }
       });
 
-    // TC-NFR-06: Resynchronize immediately when corridor mobile connection recovers
+    // Guarantee <= 2s sync resilience even on networks that throttle WebSockets
+    const syncInterval = setInterval(() => {
+      fetchLiveEwt(visitToken);
+    }, 2000);
+
     const handleOnline = () => {
       setWsStatus('CONNECTING');
       fetchLiveEwt(visitToken);
@@ -157,6 +154,7 @@ function PatientCheckInContent() {
     window.addEventListener('offline', handleOffline);
 
     return () => {
+      clearInterval(syncInterval);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       supabase.removeChannel(channel);

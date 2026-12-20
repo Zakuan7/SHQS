@@ -54,20 +54,26 @@ export default function NurseConsolePage() {
     }
   }, [deptCode]);
 
+  const broadcastRef = React.useRef<ReturnType<typeof supabase.channel> | null>(null);
+
   useEffect(() => {
     fetchQueue();
 
     const channel = supabase
-      .channel(`nurse-queue-${deptCode}`)
+      .channel('shqs-global-broadcast')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
         fetchQueue();
       })
       .subscribe();
 
+    broadcastRef.current = channel;
+
     return () => {
       supabase.removeChannel(channel);
+      broadcastRef.current = null;
     };
   }, [deptCode, fetchQueue]);
+
 
   const handleAction = async (
     action: 'CALL_NEXT' | 'EMERGENCY_FLAG' | 'COMPLETE_STAGE' | 'SOFT_HOLD' | 'EXPIRE_HOLDS',
@@ -79,6 +85,11 @@ export default function NurseConsolePage() {
       p_dept_code: deptCode,
       p_ticket_id: ticketId ?? null,
     });
+    await broadcastRef.current?.send({
+      type: 'broadcast',
+      event: 'queue_updated',
+      payload: { ts: Date.now() },
+    });
     await fetchQueue();
     setBusy(false);
   };
@@ -88,6 +99,11 @@ export default function NurseConsolePage() {
     await supabase.rpc('toggle_green_pass', {
       p_visit_id: visitId,
       p_ticket_id: ticketId,
+    });
+    await broadcastRef.current?.send({
+      type: 'broadcast',
+      event: 'queue_updated',
+      payload: { ts: Date.now() },
     });
     await fetchQueue();
     setBusy(false);
