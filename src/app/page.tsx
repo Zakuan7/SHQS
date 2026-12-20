@@ -41,6 +41,7 @@ function PatientCheckInContent() {
   const [visitClosed, setVisitClosed] = useState(false);
   const [holdSecsLeft, setHoldSecsLeft] = useState<number>(0);
   const [alertsEnabled, setAlertsEnabled] = useState<boolean>(false);
+  const [wsStatus, setWsStatus] = useState<'CONNECTING' | 'LIVE' | 'OFFLINE'>('CONNECTING');
 
   const lastAlertKeyRef = useRef<string>('');
   const t = translations[lang];
@@ -116,6 +117,7 @@ function PatientCheckInContent() {
 
   useEffect(() => {
     if (!visitToken) return;
+    setWsStatus('CONNECTING');
     fetchLiveEwt(visitToken);
 
     const channel = supabase
@@ -132,14 +134,31 @@ function PatientCheckInContent() {
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'patient_visits' }, () => {
         fetchLiveEwt(visitToken);
       })
-      .subscribe();
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'queue_pulse' }, () => {
+        fetchLiveEwt(visitToken);
+      })
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') setWsStatus('LIVE');
+        else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setWsStatus('OFFLINE');
+        } else {
+          setWsStatus('CONNECTING');
+        }
+      });
 
     // TC-NFR-06: Resynchronize immediately when corridor mobile connection recovers
-    const handleOnline = () => fetchLiveEwt(visitToken);
+    const handleOnline = () => {
+      setWsStatus('CONNECTING');
+      fetchLiveEwt(visitToken);
+    };
+    const handleOffline = () => setWsStatus('OFFLINE');
+
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       supabase.removeChannel(channel);
     };
   }, [visitToken, fetchLiveEwt]);
@@ -428,8 +447,25 @@ function PatientCheckInContent() {
                 <span className="text-sm font-bold uppercase tracking-wider">
                   {lang === 'bm' ? liveData.dept_name_bm : liveData.dept_name_en}
                 </span>
-                <span className="text-xs font-mono bg-teal-900 px-2.5 py-1 rounded">
-                  LIVE • {liveData.appointment_ref_code}
+                <span
+                  className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold px-2.5 py-1 rounded-full ${
+                    wsStatus === 'LIVE'
+                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-500'
+                      : wsStatus === 'CONNECTING'
+                      ? 'bg-amber-950 text-amber-300 border border-amber-500'
+                      : 'bg-red-950 text-red-300 border border-red-500'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      wsStatus === 'LIVE'
+                        ? 'bg-emerald-400 animate-pulse'
+                        : wsStatus === 'CONNECTING'
+                        ? 'bg-amber-400 animate-ping'
+                        : 'bg-red-400'
+                    }`}
+                  />
+                  {wsStatus} • {liveData.appointment_ref_code}
                 </span>
               </div>
 

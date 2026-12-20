@@ -100,9 +100,18 @@ export default function AdminDashboardPage() {
       p_counter_id: counter.counter_id,
       p_counter_status: nextStatus,
     });
-        await loadDashboard();
+    await loadDashboard();
     setSaving(false);
     setToast(`${counter.room_name} set to ${nextStatus}.`);
+  };
+
+  const handleResetDemoVisits = async () => {
+    setSaving(true);
+    setToast(null);
+    await supabase.rpc('reset_demo_visits');
+    await loadDashboard();
+    setSaving(false);
+    setToast('Demo visits reset! Active codes: HSA-10001, HSA-10002, HSA-10003 (Too early: HSA-10004).');
   };
 
   if (!authorized) return null;
@@ -116,6 +125,14 @@ export default function AdminDashboardPage() {
             </p>
             <h1 className="text-xl font-extrabold">SHQS Operational Analytics & Clinic Config</h1>
           </div>
+          <button
+              type="button"
+              disabled={saving}
+              onClick={handleResetDemoVisits}
+              className="px-3 py-1.5 rounded-lg text-xs font-bold bg-teal-600 hover:bg-teal-500 text-white transition"
+          >
+              Reset / Seed Demo Visits
+          </button>
           <span className="text-xs font-mono bg-blue-950 border border-blue-700 px-3 py-1.5 rounded-lg">
             PDPA Zero-PII Mode
           </span>
@@ -123,7 +140,7 @@ export default function AdminDashboardPage() {
               type="button"
               onClick={handleLogout}
               className="px-3 py-1.5 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition"
-            >
+          >
               Logout
           </button>
         </div>
