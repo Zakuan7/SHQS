@@ -46,6 +46,21 @@ function PatientCheckInContent() {
   
   const searchParams = useSearchParams();
   const [copiedShare, setCopiedShare] = useState(false);
+  
+  const [earlySlotInfo, setEarlySlotInfo] = useState<{ ref: string; slot: string } | null>(null);
+  const [localHistory, setLocalHistory] = useState<
+    Array<{ ref: string; ticket: string; date: string; greenPass: boolean }>
+  >([]);
+
+  // Load patient's own device-local visit history on mount
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('shqs_device_history');
+      if (saved) setLocalHistory(JSON.parse(saved));
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
 
   // Caregiver / Proxy Direct Token Access (?token=<UUIDv4>)
   useEffect(() => {
@@ -132,7 +147,28 @@ function PatientCheckInContent() {
       }
       if (data) {
         if (data.length === 0) {
-          setLiveData(null);
+          setLiveData((prev) => {
+            if (prev) {
+              const entry = {
+                ref: prev.appointment_ref_code,
+                ticket: prev.ticket_no,
+                date: new Date().toLocaleDateString('en-MY', {
+                  day: '2-digit',
+                  month: 'short',
+                  year: 'numeric',
+                }),
+                greenPass: prev.green_pass_verified,
+              };
+              setLocalHistory((oldList) => {
+                const updated = [entry, ...oldList.filter((x) => x.ref !== entry.ref)];
+                try {
+                  localStorage.setItem('shqs_device_history', JSON.stringify(updated));
+                } catch {}
+                return updated;
+              });
+            }
+            return null;
+          });
           setVisitClosed(true);
         } else {
           const row: LiveQueueData = data[0];
@@ -222,6 +258,7 @@ function PatientCheckInContent() {
 
     setLoading(true);
     setErrorMsg(null);
+    setEarlySlotInfo(null);
 
     const { data, error } = await supabase.rpc('verify_appointment_slot', {
       p_ref_code: refCode.trim(),
@@ -242,6 +279,10 @@ function PatientCheckInContent() {
           hour: '2-digit',
           minute: '2-digit',
         });
+        setEarlySlotInfo({
+          ref: refCode.trim().toUpperCase(),
+          slot: result.scheduled_slot,
+        });
         setErrorMsg(`${t.errTooEarly} ${slotTime}`);
       } else if (result.error_code === 'TOKEN_EXPIRED') setErrorMsg(t.errExpired);
       else setErrorMsg(t.errGeneric);
@@ -253,6 +294,38 @@ function PatientCheckInContent() {
       setVisitClosed(false);
       setVisitToken(result.visit_qr_token);
     }
+  };
+
+    const downloadCalendarReminder = (ref: string, slotIso: string) => {
+    const start = new Date(slotIso);
+    const end = new Date(start.getTime() + 30 * 60 * 1000);
+    const fmt = (d: Date) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//SHQS HSAJB//Outpatient Reminder//EN',
+      'BEGIN:VEVENT',
+      `DTSTART:${fmt(start)}`,
+      `DTEND:${fmt(end)}`,
+      `SUMMARY:HSAJB Specialist Clinic Appointment (${ref})`,
+      `DESCRIPTION:Appointment Ref: ${ref}. Check-in opens 1 hour before slot at clinic door kiosk.`,
+      'LOCATION:Hospital Sultanah Aminah Johor Bahru (HSAJB)',
+      'BEGIN:VALARM',
+      'TRIGGER:-PT60M',
+      'ACTION:DISPLAY',
+      'DESCRIPTION:SHQS 1-Hour Check-In Window Open',
+      'END:VALARM',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SHQS-${ref}.ics`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleConfirmDoorAttendance = async () => {
@@ -347,47 +420,98 @@ function PatientCheckInContent() {
             </button>
           </section>
         ) : !verifiedSlot ? (
-          <form
-            onSubmit={handleVerifySlot}
-            className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5"
-          >
-            <div>
-              <label htmlFor="refCode" className="block text-base font-bold text-slate-800 mb-2">
-                {t.refCodeLabel}
-              </label>
-              <input
-                id="refCode"
-                type="text"
-                value={refCode}
-                onChange={(e) => setRefCode(e.target.value)}
-                placeholder={t.refCodePlaceholder}
-                className="w-full text-xl font-mono uppercase tracking-wider px-4 py-3.5 rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none"
-                required
-              />
-            </div>
+          <>
+            <form
+              onSubmit={handleVerifySlot}
+              className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5"
+            >
+              <div>
+                <label htmlFor="refCode" className="block text-base font-bold text-slate-800 mb-2">
+                  {t.refCodeLabel}
+                </label>
+                <input
+                  id="refCode"
+                  type="text"
+                  value={refCode}
+                  onChange={(e) => setRefCode(e.target.value)}
+                  placeholder={t.refCodePlaceholder}
+                  className="w-full text-xl font-mono uppercase tracking-wider px-4 py-3.5 rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none"
+                  required
+                />
+              </div>
 
-            {errorMsg && (
-              <div
-                role="alert"
-                className="bg-red-50 border-l-4 border-red-600 text-red-800 p-4 rounded-r-xl text-base font-medium"
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="bg-red-50 border-l-4 border-red-600 text-red-800 p-4 rounded-r-xl text-base font-medium space-y-3"
+                >
+                  <p>{errorMsg}</p>
+                  {earlySlotInfo && (
+                    <button
+                      type="button"
+                      onClick={() => downloadCalendarReminder(earlySlotInfo.ref, earlySlotInfo.slot)}
+                      className="w-full bg-[#0F2C59] hover:bg-blue-950 text-white font-bold py-2.5 px-3 rounded-lg text-xs transition"
+                    >
+                      📅 {t.addCalendarBtn}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full bg-[#0F2C59] hover:bg-blue-950 disabled:opacity-50 text-white text-lg font-bold py-4 rounded-xl shadow transition"
               >
-                {errorMsg}
+                {loading ? t.checkingIn : t.verifySlotBtn}
+              </button>
+
+              <div className="bg-teal-50 border border-teal-200 rounded-xl p-4 space-y-1.5 text-sm text-teal-950">
+                <p className="font-semibold">• {t.gateRuleNote}</p>
+                <p>• {t.privacyNote}</p>
+              </div>
+            </form>
+
+            {localHistory.length > 0 && (
+              <div className="mt-6 bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-[#0F2C59]">{t.historyHeading}</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.removeItem('shqs_device_history');
+                      setLocalHistory([]);
+                    }}
+                    className="text-xs text-red-600 hover:underline font-semibold"
+                  >
+                    {t.clearHistoryBtn}
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-100 text-xs">
+                  {localHistory.map((item, idx) => (
+                    <div key={`${item.ref}-${idx}`} className="py-2.5 flex items-center justify-between">
+                      <div>
+                        <p className="font-bold font-mono text-slate-900">
+                          {item.ref} • {item.ticket}
+                        </p>
+                        <p className="text-slate-500">{item.date}</p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {item.greenPass && (
+                          <span className="bg-emerald-100 text-emerald-900 font-bold px-2 py-0.5 rounded">
+                            GREEN-PASS
+                          </span>
+                        )}
+                        <span className="bg-slate-100 text-slate-700 font-bold px-2 py-0.5 rounded">
+                          ✓ {t.receiptCompletedBadge}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full bg-[#0F2C59] hover:bg-blue-950 disabled:opacity-50 text-white text-lg font-bold py-4 rounded-xl shadow transition"
-            >
-              {loading ? t.checkingIn : t.verifySlotBtn}
-            </button>
-
-            <div className="bg-teal-50 border border-teal-200 rounded-xl p-4 space-y-1.5 text-sm text-teal-950">
-              <p className="font-semibold">• {t.gateRuleNote}</p>
-              <p>• {t.privacyNote}</p>
-            </div>
-          </form>
+          </>          
         ) : !visitToken || !liveData ? (
           <section className="bg-white rounded-2xl shadow-sm border-2 border-teal-600 p-6 space-y-5 text-center">
             <div className="inline-block bg-emerald-100 text-emerald-900 font-bold px-3.5 py-1.5 rounded-full text-xs">
