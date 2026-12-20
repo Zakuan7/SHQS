@@ -4,6 +4,7 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react
 import { supabase } from '@/lib/supabase';
 import { Language, translations } from '@/lib/i18n';
 import DoorQrScanner from '@/components/DoorQrScanner';
+import Link from 'next/link';
 
 interface LiveQueueData {
   visit_id: string;
@@ -577,6 +578,18 @@ function PatientCheckInContent() {
           </section>
         )}
       </div>
+      <footer className="max-w-xl w-full mx-auto px-4 py-4 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
+        <span>SHQS • PDPA 2010 Zero-PII</span>
+        <div className="flex items-center gap-3">
+          <Link href="/kiosk" className="hover:text-[#0F2C59] font-semibold">
+            Door Kiosk
+          </Link>
+          <span>•</span>
+          <Link href="/login" className="hover:text-[#0F2C59] font-semibold">
+            Staff Portal
+          </Link>
+        </div>
+      </footer>
     </main>
   );
 }

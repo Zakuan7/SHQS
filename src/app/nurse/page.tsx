@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 
 interface QueueTicket {
@@ -22,6 +23,27 @@ export default function NurseConsolePage() {
   const [deptCode, setDeptCode] = useState<'CLN' | 'PHM'>('CLN');
   const [tickets, setTickets] = useState<QueueTicket[]>([]);
   const [busy, setBusy] = useState(false);
+  const router = useRouter();
+  const [authorized, setAuthorized] = useState(false);
+
+  useEffect(() => {
+    const raw = sessionStorage.getItem('shqs_staff');
+    if (!raw) {
+      router.replace('/login');
+      return;
+    }
+    const user = JSON.parse(raw);
+    if (user.role !== 'CLINIC_NURSE') {
+      router.replace('/login');
+      return;
+    }
+    setAuthorized(true);
+  }, [router]);
+
+  const handleLogout = () => {
+    sessionStorage.removeItem('shqs_staff');
+    router.replace('/login');
+  };
 
   const fetchQueue = useCallback(async () => {
     const { data, error } = await supabase.rpc('get_department_queue', {
@@ -77,6 +99,7 @@ export default function NurseConsolePage() {
     (t) => t.status !== 'IN_CONSULTATION' && t.status !== 'SOFT_HOLD'
   );
 
+  if (!authorized) return null;
   return (
     <main className="min-h-screen bg-slate-100 text-slate-900">
       <header className="bg-[#0F2C59] text-white shadow">
@@ -106,6 +129,13 @@ export default function NurseConsolePage() {
               }`}
             >
               Pharmacy (PHM)
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="px-3 py-2 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition"
+            >
+              Logout
             </button>
           </div>
         </div>

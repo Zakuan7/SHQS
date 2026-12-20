@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 
 interface DeptAnalytics {
@@ -36,6 +37,28 @@ export default function AdminDashboardPage() {
   const [depts, setDepts] = useState<DeptConfig[]>([]);
   const [counters, setCounters] = useState<CounterRow[]>([]);
   const [saving, setSaving] = useState(false);
+  const router = useRouter();
+  const [authorized, setAuthorized] = useState(false);
+
+  useEffect(() => {
+    const raw = sessionStorage.getItem('shqs_staff');
+    if (!raw) {
+      router.replace('/login');
+      return;
+    }
+    const user = JSON.parse(raw);
+    if (user.role !== 'SYSTEM_ADMIN') {
+      router.replace('/login');
+      return;
+    }
+    setAuthorized(true);
+  }, [router]);
+
+  const handleLogout = () => {
+    sessionStorage.removeItem('shqs_staff');
+    router.replace('/login');
+  };
+
   const [toast, setToast] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
@@ -82,6 +105,7 @@ export default function AdminDashboardPage() {
     setToast(`${counter.room_name} set to ${nextStatus}.`);
   };
 
+  if (!authorized) return null;
   return (
     <main className="min-h-screen bg-slate-100 text-slate-900">
       <header className="bg-[#0F2C59] text-white shadow">
@@ -95,6 +119,13 @@ export default function AdminDashboardPage() {
           <span className="text-xs font-mono bg-blue-950 border border-blue-700 px-3 py-1.5 rounded-lg">
             PDPA Zero-PII Mode
           </span>
+          <button
+              type="button"
+              onClick={handleLogout}
+              className="px-3 py-1.5 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition"
+            >
+              Logout
+          </button>
         </div>
       </header>
 
