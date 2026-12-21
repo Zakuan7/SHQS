@@ -2,14 +2,18 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
+import { GOTICKET_SESSION_KEY, StaffSession, StageCode } from '@/lib/goticket-types';
 
-interface QueueTicket {
+interface QueueRow {
   ticket_id: string;
   visit_id: string;
-  appointment_ref_code: string;
-  scheduled_slot: string;
-  green_pass_verified: boolean;
+  visit_type: 'WALK_IN' | 'APPOINTMENT';
+  appointment_ref_code: string | null;
+  effective_priority_time: string;
+  is_priority: boolean;
+  panel_verified: boolean;
   ticket_no: string;
   status: string;
   is_emergency: boolean;
@@ -19,335 +23,511 @@ interface QueueTicket {
   called_at: string | null;
 }
 
+interface CounterOption {
+  counter_id: string;
+  room_name: string;
+  status: string;
+  ema_avg_sec: number;
+}
+
+const STAGES: { code: StageCode; label: string }[] = [
+  { code: 'REG', label: '1. Registration' },
+  { code: 'CLN', label: '2. Consultation' },
+  { code: 'PHM', label: '3. Pharmacy' },
+];
+
 export default function NurseConsolePage() {
-  const [deptCode, setDeptCode] = useState<'CLN' | 'PHM'>('CLN');
-  const [tickets, setTickets] = useState<QueueTicket[]>([]);
-  const [busy, setBusy] = useState(false);
   const router = useRouter();
-  const [authorized, setAuthorized] = useState(false);
+  const [session, setSession] = useState<StaffSession | null>(null);
+  const [activeBranch, setActiveBranch] = useState<string>('KS-SETIA');
+  const [activeStage, setActiveStage] = useState<StageCode>('CLN');
+  const [queue, setQueue] = useState<QueueRow[]>([]);
+  const [counters, setCounters] = useState<CounterOption[]>([]);
+  const [selectedCounter, setSelectedCounter] = useState<string>('');
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Assisted Walk-In Modal state (for elderly / no-phone patients)
+  const [showWalkinModal, setShowWalkinModal] = useState(false);
+  const [assistPriority, setAssistPriority] = useState(false);
+  const [assistPanel, setAssistPanel] = useState(false);
 
   useEffect(() => {
-    const raw = sessionStorage.getItem('shqs_staff');
+    const raw = localStorage.getItem(GOTICKET_SESSION_KEY);
     if (!raw) {
       router.replace('/login');
       return;
     }
-    const user = JSON.parse(raw);
-    if (user.role !== 'CLINIC_NURSE') {
-      router.replace('/login');
-      return;
+    const parsed: StaffSession = JSON.parse(raw);
+    setSession(parsed);
+    if (parsed.branch_code) {
+      setActiveBranch(parsed.branch_code);
     }
-    setAuthorized(true);
   }, [router]);
 
-  const handleLogout = () => {
-    sessionStorage.removeItem('shqs_staff');
-    router.replace('/login');
+  const showNotice = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3000);
   };
 
-  const fetchQueue = useCallback(async () => {
-    const { data, error } = await supabase.rpc('get_department_queue', {
-      p_dept_code: deptCode,
-    });
-    if (!error && data) {
-      setTickets(data);
-    }
-  }, [deptCode]);
+  const loadCounters = useCallback(async () => {
+    const { data } = await supabase
+      .from('counters')
+      .select('counter_id, room_name, status, ema_avg_sec, departments!inner(dept_code, branches!inner(branch_code))')
+      .eq('departments.dept_code', activeStage)
+      .eq('departments.branches.branch_code', activeBranch)
+      .eq('status', 'ACTIVE');
 
-  const broadcastRef = React.useRef<ReturnType<typeof supabase.channel> | null>(null);
+    if (data) {
+      const list = data as unknown as CounterOption[];
+      setCounters(list);
+      if (list.length > 0 && !list.some((c) => c.counter_id === selectedCounter)) {
+        setSelectedCounter(list[0].counter_id);
+      }
+    }
+  }, [activeBranch, activeStage, selectedCounter]);
+
+  const loadQueue = useCallback(async () => {
+    const { data } = await supabase.rpc('get_department_queue', {
+      p_branch_code: activeBranch,
+      p_dept_code: activeStage,
+    });
+    if (data) setQueue(data as QueueRow[]);
+  }, [activeBranch, activeStage]);
 
   useEffect(() => {
-    fetchQueue();
+    if (!session) return;
+    loadCounters();
+    loadQueue();
 
     const channel = supabase
-      .channel('shqs-global-broadcast')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
-        fetchQueue();
+      .channel(`staff-console-${activeBranch}-${activeStage}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'queue_pulse' }, () => {
+        loadQueue();
+        loadCounters();
       })
       .subscribe();
 
-    broadcastRef.current = channel;
+    const poll = setInterval(() => {
+      loadQueue();
+    }, 2500);
 
     return () => {
       supabase.removeChannel(channel);
-      broadcastRef.current = null;
+      clearInterval(poll);
     };
-  }, [deptCode, fetchQueue]);
+  }, [session, activeBranch, activeStage, loadCounters, loadQueue]);
 
-
-  const handleAction = async (
-    action: 'CALL_NEXT' | 'EMERGENCY_FLAG' | 'COMPLETE_STAGE' | 'SOFT_HOLD' | 'EXPIRE_HOLDS',
-    ticketId?: string
-  ) => {
+  const runDispatch = async (action: string, ticketId: string | null = null) => {
+    if (!session) return;
     setBusy(true);
-    await supabase.rpc('nurse_dispatch_action', {
+    const { data, error } = await supabase.rpc('nurse_dispatch_action', {
       p_action: action,
-      p_dept_code: deptCode,
-      p_ticket_id: ticketId ?? null,
-    });
-    await broadcastRef.current?.send({
-      type: 'broadcast',
-      event: 'queue_updated',
-      payload: { ts: Date.now() },
-    });
-    await fetchQueue();
-    setBusy(false);
-  };
-
-  const handleToggleGreenPass = async (visitId: string, ticketId: string) => {
-    setBusy(true);
-    await supabase.rpc('toggle_green_pass', {
-      p_visit_id: visitId,
+      p_branch_code: activeBranch,
+      p_dept_code: activeStage,
+      p_counter_id: selectedCounter || null,
       p_ticket_id: ticketId,
+      p_staff_id: session.staff_id,
     });
-    await broadcastRef.current?.send({
-      type: 'broadcast',
-      event: 'queue_updated',
-      payload: { ts: Date.now() },
-    });
-    await fetchQueue();
     setBusy(false);
+
+    if (error) {
+      showNotice(`Error: ${error.message}`);
+      return;
+    }
+    if (!data) {
+      showNotice('No eligible ticket for that action.');
+      return;
+    }
+    await loadQueue();
+    await loadCounters();
   };
 
-  const activeConsults = tickets.filter((t) => t.status === 'IN_CONSULTATION');
-  const softHoldQueue = tickets.filter((t) => t.status === 'SOFT_HOLD');
-  const waitingQueue = tickets.filter(
-    (t) => t.status !== 'IN_CONSULTATION' && t.status !== 'SOFT_HOLD'
-  );
+  const handleToggleBadge = async (visitId: string, ticketId: string, badgeType: 'PRIORITY' | 'PANEL') => {
+    if (!session) return;
+    setBusy(true);
+    await supabase.rpc('toggle_visit_badges', {
+      p_visit_id: visitId,
+      p_badge_type: badgeType,
+      p_ticket_id: ticketId,
+      p_staff_id: session.staff_id,
+    });
+    setBusy(false);
+    await loadQueue();
+  };
 
-  if (!authorized) return null;
+  const handleAssistedWalkIn = async () => {
+    if (!session) return;
+    setBusy(true);
+    const { data, error } = await supabase.rpc('join_walkin_queue', {
+      p_branch_code: activeBranch,
+      p_is_priority: assistPriority,
+      p_panel_verified: assistPanel,
+      p_staff_id: session.staff_id,
+    });
+    setBusy(false);
+
+    if (error) {
+      showNotice(`Walk-in failed: ${error.message}`);
+      return;
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (row?.success) {
+      showNotice(`Issued ${row.ticket_no} -> Stage ${row.first_stage_code}`);
+      setShowWalkinModal(false);
+      setAssistPriority(false);
+      setAssistPanel(false);
+      setActiveStage(row.first_stage_code as StageCode);
+      await loadQueue();
+    }
+  };
+
+  if (!session) return null;
+
+  const inConsultation = queue.filter((q) => q.status === 'IN_CONSULTATION');
+  const waitingList = queue.filter((q) => q.status !== 'IN_CONSULTATION');
+
   return (
-    <main className="min-h-screen bg-slate-100 text-slate-900">
-      <header className="bg-[#0F2C59] text-white shadow">
-        <div className="max-w-5xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-4">
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        {/* Top Enterprise Header */}
+        <header className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <p className="text-xs uppercase tracking-wider text-teal-300 font-bold">
-              KKM • Hospital Sultanah Aminah Johor Bahru
-            </p>
-            <h1 className="text-xl font-extrabold">SHQS Clinic Counter Terminal</h1>
-          </div>
-
-          <div className="flex items-center gap-2 bg-blue-950 p-1 rounded-xl border border-blue-800">
-            <button
-              type="button"
-              onClick={() => setDeptCode('CLN')}
-              className={`px-4 py-2 rounded-lg text-sm font-bold transition ${
-                deptCode === 'CLN' ? 'bg-teal-600 text-white' : 'text-blue-200 hover:text-white'
-              }`}
-            >
-              Specialist Clinic (CLN)
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeptCode('PHM')}
-              className={`px-4 py-2 rounded-lg text-sm font-bold transition ${
-                deptCode === 'PHM' ? 'bg-teal-600 text-white' : 'text-blue-200 hover:text-white'
-              }`}
-            >
-              Pharmacy (PHM)
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="px-3 py-2 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition"
-            >
-              Logout
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <div className="max-w-5xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left Column: Active Calls & 15-Min SOFT_HOLD Panel */}
-        <section className="lg:col-span-1 space-y-5">
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-lg font-extrabold text-[#0F2C59]">Currently Serving</h2>
-              <span className="text-xs font-bold bg-teal-100 text-teal-900 px-2.5 py-1 rounded-full">
-                {activeConsults.length} Active
+            <div className="flex items-center gap-2">
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-teal-500/15 text-teal-400 border border-teal-500/30">
+                {session.plan_tier}
               </span>
+              <span className="text-xs text-slate-400">{session.org_name}</span>
             </div>
+            <h1 className="text-xl font-bold text-white mt-1">
+              Counter Dispatch Terminal • {activeBranch}
+            </h1>
+            <p className="text-xs text-slate-400">
+              Logged in as <span className="font-mono text-slate-200">{session.staff_code}</span> ({session.role})
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {session.role === 'HQ_ADMIN' && (
+              <select
+                value={activeBranch}
+                onChange={(e) => setActiveBranch(e.target.value)}
+                className="rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+              >
+                <option value="KS-SETIA">KS-SETIA (Setia Alam)</option>
+                <option value="KS-SUBANG">KS-SUBANG (SS15 Subang)</option>
+              </select>
+            )}
 
             <button
               type="button"
-              disabled={busy || waitingQueue.length === 0}
-              onClick={() => handleAction('CALL_NEXT')}
-              className="w-full bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white font-bold py-3.5 rounded-xl shadow mb-4 transition"
+              onClick={() => setShowWalkinModal(true)}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition"
             >
-              Call Next Patient (Slot-Ordered)
+              + Issue Assisted Walk-In
             </button>
 
-            {activeConsults.length === 0 ? (
-              <p className="text-sm text-slate-500 text-center py-6 bg-slate-50 rounded-xl">
-                No active patient inside room.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {activeConsults.map((t) => (
-                  <div
-                    key={t.ticket_id}
-                    className="border-2 border-teal-600 bg-teal-50/50 rounded-xl p-4 space-y-3"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-3xl font-black text-[#0F2C59]">{t.ticket_no}</span>
-                      <span className="text-xs font-mono bg-white px-2 py-1 rounded border">
-                        {t.appointment_ref_code}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleAction('COMPLETE_STAGE', t.ticket_id)}
-                        className="bg-[#0F2C59] hover:bg-blue-950 text-white font-bold py-2.5 px-2 rounded-lg text-xs transition"
-                      >
-                        {deptCode === 'CLN' ? 'Complete → Pharmacy' : 'Complete Dispensing'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleAction('SOFT_HOLD', t.ticket_id)}
-                        className="bg-amber-600 hover:bg-amber-700 text-white font-bold py-2.5 px-2 rounded-lg text-xs transition"
-                      >
-                        No Response (Soft Hold)
-                      </button>
-                      <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleToggleGreenPass(t.visit_id, t.ticket_id)}
-                      className={`w-full font-bold py-2 px-2 rounded-lg text-xs border transition ${
-                        t.green_pass_verified
-                          ? 'bg-emerald-600 text-white border-emerald-700'
-                          : 'bg-white hover:bg-emerald-50 text-emerald-800 border-emerald-400'
-                      }`}
-                    >
-                      {t.green_pass_verified ? '✓ GREEN-PASS Verified (Undo)' : 'Verify GREEN-PASS (Senior/OKU)'}
-                    </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+            <Link
+              href="/admin"
+              className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition"
+            >
+              Admin / Analytics →
+            </Link>
 
-          {/* 15-Minute SOFT_HOLD Grace Panel */}
-          <div className="bg-white rounded-2xl shadow-sm border border-amber-300 p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-extrabold text-amber-900">
-                15-Min Soft Hold ({softHoldQueue.length})
-              </h2>
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.removeItem(GOTICKET_SESSION_KEY);
+                router.push('/login');
+              }}
+              className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-400"
+            >
+              Sign Out
+            </button>
+          </div>
+        </header>
+
+        {toast && (
+          <div className="rounded-xl bg-teal-500/15 border border-teal-500/40 px-4 py-2.5 text-xs text-teal-200 font-medium">
+            {toast}
+          </div>
+        )}
+
+        {/* 3-Stage Switcher + Room Selector + Primary Dispatch Actions */}
+        <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {STAGES.map((st) => (
+                <button
+                  key={st.code}
+                  type="button"
+                  onClick={() => setActiveStage(st.code)}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+                    activeStage === st.code
+                      ? 'bg-teal-600 text-white shadow'
+                      : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
             </div>
 
-            {softHoldQueue.length === 0 ? (
-              <p className="text-xs text-slate-500 text-center py-4 bg-slate-50 rounded-xl">
-                No tickets currently in grace hold.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {softHoldQueue.map((t) => (
-                  <div
-                    key={t.ticket_id}
-                    className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-center justify-between gap-2"
-                  >
-                    <div>
-                      <p className="font-extrabold text-[#0F2C59]">{t.ticket_no}</p>
-                      <p className="text-xs text-amber-900 font-mono">
-                        Hold until:{' '}
-                        {t.soft_hold_expires_at
-                          ? new Date(t.soft_hold_expires_at).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : '--:--'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleAction('EXPIRE_HOLDS', t.ticket_id)}
-                      className="bg-red-600 hover:bg-red-700 text-white font-bold px-2.5 py-1.5 rounded-lg text-xs"
-                    >
-                      Expire Hold
-                    </button>
-                  </div>
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-slate-400">Active Room:</label>
+              <select
+                value={selectedCounter}
+                onChange={(e) => setSelectedCounter(e.target.value)}
+                className="rounded-xl bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white"
+              >
+                {counters.map((c) => (
+                  <option key={c.counter_id} value={c.counter_id}>
+                    {c.room_name} (EMA: {Math.round(c.ema_avg_sec / 60)}m)
+                  </option>
                 ))}
-              </div>
-            )}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => runDispatch('CALL_NEXT')}
+              className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition"
+            >
+              ▶ Call Next Patient ({activeStage})
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => runDispatch('EXPIRE_HOLDS')}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-300 transition"
+            >
+              Expire Overdue Soft-Holds
+            </button>
           </div>
         </section>
 
-        {/* Right Column: Slot-Ordered Waiting Queue */}
-        <section className="lg:col-span-2 bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-extrabold text-[#0F2C59]">
-              Waiting Queue ({waitingQueue.length})
-            </h2>
-            <span className="text-xs text-slate-500">
-              Ordered by: Emergency → Scheduled Slot → Arrival
-            </span>
-          </div>
+        {/* Currently Serving / In Consultation */}
+        <section className="space-y-3">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Currently Serving in {activeStage} ({inConsultation.length})
+          </h2>
 
-          {waitingQueue.length === 0 ? (
-            <p className="text-sm text-slate-500 text-center py-10 bg-slate-50 rounded-xl">
-              Queue is currently empty.
-            </p>
+          {inConsultation.length === 0 ? (
+            <div className="rounded-2xl bg-slate-900/60 border border-slate-800 p-5 text-xs text-slate-500">
+              No patient currently inside {activeStage}. Click &ldquo;Call Next Patient&rdquo; to dispatch.
+            </div>
           ) : (
-            <div className="divide-y divide-slate-200">
-              {waitingQueue.map((t, idx) => (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {inConsultation.map((item) => (
                 <div
-                  key={t.ticket_id}
-                  className="py-3.5 flex flex-wrap items-center justify-between gap-3"
+                  key={item.ticket_id}
+                  className="rounded-2xl bg-slate-900 border border-emerald-500/40 p-4 flex flex-col justify-between gap-4"
                 >
-                  <div className="flex items-center gap-3">
-                    <span className="w-7 h-7 rounded-full bg-slate-200 text-slate-700 font-bold text-xs flex items-center justify-center">
-                      {idx + 1}
-                    </span>
+                  <div className="flex items-start justify-between">
                     <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xl font-extrabold text-[#0F2C59]">{t.ticket_no}</span>
-                        {t.is_emergency && (
-                          <span className="bg-red-600 text-white text-xs font-bold px-2 py-0.5 rounded">
+                      <span className="text-2xl font-black text-white">{item.ticket_no}</span>
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300">
+                          {item.visit_type}
+                        </span>
+                        {item.is_emergency && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300">
                             EMERGENCY
                           </span>
                         )}
-                        {t.status === 'REINSERTED_P2' && (
-                          <span className="bg-purple-700 text-white text-xs font-bold px-2 py-0.5 rounded">
-                            P2 RE-ENTRY
+                        {item.is_priority && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-300">
+                            ★ PRIORITY
                           </span>
                         )}
-                        {t.green_pass_verified && (
-                          <span className="bg-emerald-600 text-white text-xs font-bold px-2 py-0.5 rounded">
-                            GREEN-PASS
+                        {item.panel_verified && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300">
+                            ✓ PANEL
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-500 font-mono">
-                        Ref: {t.appointment_ref_code} • Slot:{' '}
-                        {new Date(t.scheduled_slot).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}{' '}
-                        • {t.status}
-                      </p>
                     </div>
-                  </div>
 
-                  {!t.is_emergency && (
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleAction('EMERGENCY_FLAG', t.ticket_id)}
-                      className="border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 font-bold px-3 py-1.5 rounded-lg text-xs transition"
+                      onClick={() => runDispatch('COMPLETE_STAGE', item.ticket_id)}
+                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-xs font-bold text-white transition"
                     >
-                      Flag Emergency
+                      ✓ Complete Stage →
                     </button>
-                  )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => runDispatch('SOFT_HOLD', item.ticket_id)}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-semibold"
+                    >
+                      15m Soft-Hold (No-Show Grace)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleToggleBadge(item.visit_id, item.ticket_id, 'PANEL')}
+                      className="px-3 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-[11px] font-semibold"
+                    >
+                      Toggle Panel/GL
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Waiting & Soft-Hold Queue */}
+        <section className="space-y-3">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Waiting & Grace Hold Queue ({waitingList.length})
+          </h2>
+
+          {waitingList.length === 0 ? (
+            <div className="rounded-2xl bg-slate-900/60 border border-slate-800 p-5 text-xs text-slate-500">
+              Queue is empty for {activeStage}.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {waitingList.map((item) => (
+                <div
+                  key={item.ticket_id}
+                  className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-lg font-bold text-white">{item.ticket_no}</span>
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-teal-300">
+                        {item.status}
+                      </span>
+                      <span className="text-xs text-slate-400">
+                        {item.visit_type}
+                        {item.appointment_ref_code ? ` (${item.appointment_ref_code})` : ''}
+                      </span>
+                      {item.is_emergency && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300">
+                          EMERGENCY
+                        </span>
+                      )}
+                      {item.is_priority && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-300">
+                          ★ PRIORITY
+                        </span>
+                      )}
+                      {item.panel_verified && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300">
+                          ✓ PANEL
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy || item.is_emergency}
+                      onClick={() => runDispatch('EMERGENCY_FLAG', item.ticket_id)}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 text-rose-300 text-[11px] font-semibold"
+                    >
+                      🚨 Emergency
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleToggleBadge(item.visit_id, item.ticket_id, 'PRIORITY')}
+                      className="px-2.5 py-1.5 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 text-[11px] font-semibold"
+                    >
+                      ★ Priority
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleToggleBadge(item.visit_id, item.ticket_id, 'PANEL')}
+                      className="px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-[11px] font-semibold"
+                    >
+                      ✓ Panel
+                    </button>
+
+                    {item.status === 'SOFT_HOLD' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => runDispatch('EXPIRE_HOLDS', item.ticket_id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold"
+                      >
+                        Mark No-Show
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </section>
       </div>
+
+      {/* Assisted Walk-In Modal */}
+      {showWalkinModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-white">
+              Issue Assisted Walk-In ({activeBranch})
+            </h3>
+            <p className="text-xs text-slate-400">
+              For elderly or walk-in visitors without a smartphone. Automatically routes to Stage 1.
+            </p>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={assistPriority}
+                onChange={(e) => setAssistPriority(e.target.checked)}
+                className="rounded border-slate-700"
+              />
+              <span>Senior Citizen (60+) / Pregnant / OKU Priority</span>
+            </label>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={assistPanel}
+                onChange={(e) => setAssistPanel(e.target.checked)}
+                className="rounded border-slate-700"
+              />
+              <span>Corporate Panel / Insurance GL Verified</span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowWalkinModal(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleAssistedWalkIn}
+                className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-xs font-bold text-white"
+              >
+                {busy ? 'Issuing...' : 'Issue Ticket Now'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

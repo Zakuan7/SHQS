@@ -1,804 +1,473 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { supabase } from '@/lib/supabase';
-import { Language, translations } from '@/lib/i18n';
-import DoorQrScanner from '@/components/DoorQrScanner';
 import Link from 'next/link';
+import { supabase } from '@/lib/supabase';
+import { LiveQueueTicket } from '@/lib/goticket-types';
 
-interface LiveQueueData {
-  visit_id: string;
-  appointment_ref_code: string;
-  scheduled_slot: string;
-  green_pass_verified: boolean;
-  ticket_id: string;
-  dept_code: string;
-  dept_name_bm: string;
-  dept_name_en: string;
-  room_name: string | null;
-  ticket_no: string;
-  status: string;
-  is_emergency: boolean;
-  reentry_count: number;
-  soft_hold_expires_at: string | null;
-  patients_ahead: number;
-  ewt_stage_mins: number;
-  ewt_pharmacy_mins: number;
-  ewt_total_mins: number;
-  has_active_emergency: boolean;
-  has_avalanche_alert: boolean;
-}
+const COPY = {
+  en: {
+    subtitle: 'Zero-Install Smart Clinic & Pharmacy Queue',
+    walkinTab: 'Walk-In Visit',
+    apptTab: 'Appointment Code',
+    priorityCheck: 'Senior Citizen (60+) / Pregnant / OKU Priority',
+    joinWalkinBtn: 'Join Walk-In Queue Now',
+    apptLabel: 'Appointment Reference Code',
+    apptPlaceholder: 'e.g. GT-2002',
+    verifyApptBtn: 'Check In with Appointment',
+    stage1: 'Registration',
+    stage2: 'Consultation',
+    stage3: 'Pharmacy',
+    aheadLabel: 'Ahead in Stage',
+    stageEwt: 'Current Stage Est.',
+    totalEwt: 'Total Visit Est.',
+    mins: 'mins',
+    priorityBadge: 'Priority Visit',
+    panelBadge: 'Panel / GL Verified',
+    emergencyBanner: 'Urgent clinical case prioritized — wait times adjusted automatically.',
+    avalancheBanner: 'Queue moving faster than expected due to skipped turns — please stay nearby!',
+    softHoldTitle: 'Turn Missed — 15-Min Grace Window Active',
+    softHoldDesc: 'Tap below once to rejoin the queue safely without losing your visit.',
+    rejoinBtn: 'Rejoin Queue Now (Priority-2)',
+    shareBtn: 'Copy Caregiver Live Link',
+    copied: 'Live link copied!',
+    leaveBtn: 'Exit Tracker',
+  },
+  bm: {
+    subtitle: 'Sistem Giliran Klinik & Farmasi Tanpa Muat Turun',
+    walkinTab: 'Lawatan Walk-In',
+    apptTab: 'Kod Janji Temu',
+    priorityCheck: 'Keutamaan Warga Emas (60+) / Ibu Mengandung / OKU',
+    joinWalkinBtn: 'Sertai Giliran Walk-In Sekarang',
+    apptLabel: 'Kod Rujukan Janji Temu',
+    apptPlaceholder: 'cth. GT-2002',
+    verifyApptBtn: 'Daftar Masuk Janji Temu',
+    stage1: 'Pendaftaran',
+    stage2: 'Bilik Doktor',
+    stage3: 'Farmasi',
+    aheadLabel: 'Di Hadapan',
+    stageEwt: 'Anggaran Tahap Ini',
+    totalEwt: 'Jumlah Anggaran',
+    mins: 'minit',
+    priorityBadge: 'Giliran Keutamaan',
+    panelBadge: 'Panel / GL Disahkan',
+    emergencyBanner: 'Kes kecemasan diutamakan — masa menunggu dikemas kini secara automatik.',
+    avalancheBanner: 'Giliran bergerak lebih pantas daripada jangkaan — sila bersedia berhampiran klinik!',
+    softHoldTitle: 'Giliran Terlepas — Tempoh Tangguh 15 Minit Aktif',
+    softHoldDesc: 'Tekan butang di bawah sekali untuk masuk semula ke barisan tanpa daftar baharu.',
+    rejoinBtn: 'Masuk Semula Barisan (Keutamaan-2)',
+    shareBtn: 'Salin Pautan Penjaga',
+    copied: 'Pautan langsung disalin!',
+    leaveBtn: 'Keluar',
+  },
+};
 
-function PatientCheckInContent() {
-  const [lang, setLang] = useState<Language>('bm');
-  const [refCode, setRefCode] = useState('');
-  const [verifiedSlot, setVerifiedSlot] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [reentering, setReentering] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [visitToken, setVisitToken] = useState<string | null>(null);
-  const [liveData, setLiveData] = useState<LiveQueueData | null>(null);
-  const [visitClosed, setVisitClosed] = useState(false);
-  const [holdSecsLeft, setHoldSecsLeft] = useState<number>(0);
-  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(false);
-  const [wsStatus, setWsStatus] = useState<'CONNECTING' | 'LIVE' | 'OFFLINE'>('CONNECTING');
-  
+function HomeContent() {
   const searchParams = useSearchParams();
-  const [copiedShare, setCopiedShare] = useState(false);
-  
-  const [earlySlotInfo, setEarlySlotInfo] = useState<{ ref: string; slot: string } | null>(null);
-  const [localHistory, setLocalHistory] = useState<
-    Array<{ ref: string; ticket: string; date: string; greenPass: boolean }>
-  >([]);
+  const branchParam = (searchParams.get('branch') || 'KS-SETIA').toUpperCase();
+  const tokenParam = searchParams.get('token');
 
-  // Load patient's own device-local visit history on mount
+  const [lang, setLang] = useState<'en' | 'bm'>('en');
+  const [mode, setMode] = useState<'WALK_IN' | 'APPOINTMENT'>('WALK_IN');
+  const [isPriorityReq, setIsPriorityReq] = useState(false);
+  const [refCode, setRefCode] = useState('');
+  const [activeToken, setActiveToken] = useState<string | null>(null);
+  const [ticket, setTicket] = useState<LiveQueueTicket | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const t = COPY[lang];
+
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem('shqs_device_history');
-      if (saved) setLocalHistory(JSON.parse(saved));
-    } catch {
-      // Ignore storage access errors
+    const saved = localStorage.getItem('goticket_visit_token');
+    const resolved = tokenParam || saved;
+    if (resolved) {
+      setActiveToken(resolved);
+      localStorage.setItem('goticket_visit_token', resolved);
+    }
+  }, [tokenParam]);
+
+  const fetchLiveTicket = useCallback(async (token: string) => {
+    const { data, error } = await supabase.rpc('get_live_queue_ewt', { p_token: token });
+    if (error) return;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (row) {
+      setTicket(row as LiveQueueTicket);
+    } else {
+      setTicket(null);
+      setActiveToken(null);
+      localStorage.removeItem('goticket_visit_token');
     }
   }, []);
 
-  // Caregiver / Proxy Direct Token Access (?token=<UUIDv4>)
   useEffect(() => {
-    const sharedToken = searchParams.get('token');
-    if (sharedToken && !visitToken) {
-      setVerifiedSlot('PROXY_SESSION');
-      setVisitToken(sharedToken);
-    }
-  }, [searchParams, visitToken]);
-
-  const handleShareCaregiverLink = async () => {
-    if (!visitToken) return;
-    const shareUrl = `${window.location.origin}/?token=${visitToken}`;
-    try {
-      if (navigator.share) {
-        await navigator.share({
-          title: 'SHQS Live Queue Tracker',
-          text: `${t.ticketHeading}: ${liveData?.ticket_no ?? ''}`,
-          url: shareUrl,
-        });
-      } else {
-        await navigator.clipboard.writeText(shareUrl);
-        setCopiedShare(true);
-        setTimeout(() => setCopiedShare(false), 3000);
-      }
-    } catch {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopiedShare(true);
-      setTimeout(() => setCopiedShare(false), 3000);
-    }
-  };
-
-  const lastAlertKeyRef = useRef<string>('');
-  const t = translations[lang];
-
-  const playAlertChime = useCallback(() => {
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      gain.gain.setValueAtTime(0.15, ctx.currentTime);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.35);
-    } catch {
-      // Ignore if browser blocks autoplay audio before interaction
-    }
-  }, []);
-
-  const triggerSystemAlert = useCallback(
-    (key: string, title: string, body: string) => {
-      if (lastAlertKeyRef.current === key) return;
-      lastAlertKeyRef.current = key;
-      playAlertChime();
-      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-        new Notification(title, { body });
-      }
-    },
-    [playAlertChime]
-  );
-
-  const enableBrowserAlerts = async () => {
-    playAlertChime();
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      const perm = await Notification.requestPermission();
-      setAlertsEnabled(perm === 'granted');
-        } else {
-      setAlertsEnabled(true);
-    }
-  };
-
-  const fetchLiveEwt = useCallback(
-    async (token: string) => {
-      const { data, error } = await supabase.rpc('get_live_queue_ewt', {
-        p_token: token,
-      });
-      if (error) {
-        setErrorMsg(`Live EWT RPC Error: ${error.message}`);
-        return;
-      }
-      if (data) {
-        if (data.length === 0) {
-          setLiveData((prev) => {
-            if (prev) {
-              const entry = {
-                ref: prev.appointment_ref_code,
-                ticket: prev.ticket_no,
-                date: new Date().toLocaleDateString('en-MY', {
-                  day: '2-digit',
-                  month: 'short',
-                  year: 'numeric',
-                }),
-                greenPass: prev.green_pass_verified,
-              };
-              setLocalHistory((oldList) => {
-                const updated = [entry, ...oldList.filter((x) => x.ref !== entry.ref)];
-                try {
-                  localStorage.setItem('shqs_device_history', JSON.stringify(updated));
-                } catch {}
-                return updated;
-              });
-            }
-            return null;
-          });
-          setVisitClosed(true);
-        } else {
-          const row: LiveQueueData = data[0];
-          setLiveData(row);
-          setVisitClosed(false);
-
-          if (row.has_avalanche_alert) {
-            triggerSystemAlert(`avalanche-${row.ticket_id}`, 'SHQS Alert', t.avalancheBannerText);
-          } else if (row.patients_ahead >= 1 && row.patients_ahead <= 3 && row.status === 'WAITING') {
-            triggerSystemAlert(`near-${row.ticket_id}-${row.patients_ahead}`, 'SHQS Turn Approaching', t.turnNearBannerText);
-          }
-        }
-      }
-    },
-    [t.avalancheBannerText, t.turnNearBannerText, triggerSystemAlert]
-  );
-
-    useEffect(() => {
-    if (!visitToken) return;
-    setWsStatus('CONNECTING');
-    fetchLiveEwt(visitToken);
+    if (!activeToken) return;
+    fetchLiveTicket(activeToken);
 
     const channel = supabase
-      .channel('shqs-global-broadcast', {
-        config: { broadcast: { self: true } },
+      .channel(`goticket-pulse-${activeToken}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'queue_pulse' }, () => {
+        fetchLiveTicket(activeToken);
       })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'queue_pulse' }, () => {
-        fetchLiveEwt(visitToken);
-      })
-      .on('broadcast', { event: 'queue_updated' }, () => {
-        fetchLiveEwt(visitToken);
-      })
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') setWsStatus('LIVE');
-        else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setWsStatus('OFFLINE');
-        } else {
-          setWsStatus('CONNECTING');
-        }
-      });
+      .subscribe();
 
-    // Guarantee <= 2s sync resilience even on networks that throttle WebSockets
-    const syncInterval = setInterval(() => {
-      fetchLiveEwt(visitToken);
-    }, 2000);
-
-    const handleOnline = () => {
-      setWsStatus('CONNECTING');
-      fetchLiveEwt(visitToken);
-    };
-    const handleOffline = () => setWsStatus('OFFLINE');
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
+    const poll = setInterval(() => fetchLiveTicket(activeToken), 2500);
     return () => {
-      clearInterval(syncInterval);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
       supabase.removeChannel(channel);
+      clearInterval(poll);
     };
-  }, [visitToken, fetchLiveEwt]);
+  }, [activeToken, fetchLiveTicket]);
 
-  // Live 1-second countdown while ticket is in 15-minute SOFT_HOLD
-  useEffect(() => {
-    if (!liveData || liveData.status !== 'SOFT_HOLD' || !liveData.soft_hold_expires_at) {
-      setHoldSecsLeft(0);
+  const handleJoinWalkIn = async () => {
+    setErrorMsg(null);
+    setLoading(true);
+    const { data, error } = await supabase.rpc('join_walkin_queue', {
+      p_branch_code: branchParam,
+      p_is_priority: isPriorityReq,
+      p_panel_verified: false,
+      p_staff_id: null,
+    });
+    setLoading(false);
+
+    if (error) {
+      setErrorMsg(error.message);
       return;
     }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.success) {
+      setErrorMsg(`Unable to join queue (${row?.error_code || 'UNKNOWN'}).`);
+      return;
+    }
+    localStorage.setItem('goticket_visit_token', row.visit_qr_token);
+    setActiveToken(row.visit_qr_token);
+  };
 
-    const updateTimer = () => {
-      const diff = Math.max(
-        0,
-        Math.floor((new Date(liveData.soft_hold_expires_at!).getTime() - Date.now()) / 1000)
-      );
-      setHoldSecsLeft(diff);
-    };
-
-    updateTimer();
-    const interval = setInterval(updateTimer, 1000);
-    return () => clearInterval(interval);
-  }, [liveData]);
-
-  const handleVerifySlot = async (e: React.FormEvent) => {
+  const handleAppointmentCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!refCode.trim()) return;
-
-    setLoading(true);
     setErrorMsg(null);
-    setEarlySlotInfo(null);
+    setLoading(true);
 
-    const { data, error } = await supabase.rpc('verify_appointment_slot', {
+    const { data: verifyData, error: verifyErr } = await supabase.rpc('verify_appointment_slot', {
       p_ref_code: refCode.trim(),
+      p_branch_code: branchParam,
     });
 
-    setLoading(false);
-
-    if (error || !data || data.length === 0) {
-      setErrorMsg(t.errGeneric);
+    if (verifyErr) {
+      setLoading(false);
+      setErrorMsg(verifyErr.message);
+      return;
+    }
+    const vRow = Array.isArray(verifyData) ? verifyData[0] : verifyData;
+    if (!vRow || !vRow.success) {
+      setLoading(false);
+      setErrorMsg(`Check-in blocked: ${vRow?.error_code || 'INVALID_REF_CODE'}`);
       return;
     }
 
-    const result = data[0];
-    if (!result.success) {
-      if (result.error_code === 'INVALID_REF_CODE') setErrorMsg(t.errInvalidRef);
-      else if (result.error_code === 'TOO_EARLY_1HR_GATE') {
-        const slotTime = new Date(result.scheduled_slot).toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-        });
-        setEarlySlotInfo({
-          ref: refCode.trim().toUpperCase(),
-          slot: result.scheduled_slot,
-        });
-        setErrorMsg(`${t.errTooEarly} ${slotTime}`);
-      } else if (result.error_code === 'TOKEN_EXPIRED') setErrorMsg(t.errExpired);
-      else setErrorMsg(t.errGeneric);
-      return;
-    }
-
-    setVerifiedSlot(result.scheduled_slot);
-    if (result.already_checked_in && result.visit_qr_token) {
-      setVisitClosed(false);
-      setVisitToken(result.visit_qr_token);
-    }
-  };
-
-    const downloadCalendarReminder = (ref: string, slotIso: string) => {
-    const start = new Date(slotIso);
-    const end = new Date(start.getTime() + 30 * 60 * 1000);
-    const fmt = (d: Date) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-    const ics = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'PRODID:-//SHQS HSAJB//Outpatient Reminder//EN',
-      'BEGIN:VEVENT',
-      `DTSTART:${fmt(start)}`,
-      `DTEND:${fmt(end)}`,
-      `SUMMARY:HSAJB Specialist Clinic Appointment (${ref})`,
-      `DESCRIPTION:Appointment Ref: ${ref}. Check-in opens 1 hour before slot at clinic door kiosk.`,
-      'LOCATION:Hospital Sultanah Aminah Johor Bahru (HSAJB)',
-      'BEGIN:VALARM',
-      'TRIGGER:-PT60M',
-      'ACTION:DISPLAY',
-      'DESCRIPTION:SHQS 1-Hour Check-In Window Open',
-      'END:VALARM',
-      'END:VEVENT',
-      'END:VCALENDAR',
-    ].join('\r\n');
-
-    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `SHQS-${ref}.ics`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleConfirmDoorAttendance = async () => {
-    setLoading(true);
-    setErrorMsg(null);
-
-    const { data, error } = await supabase.rpc('confirm_door_attendance', {
+    const { data: confirmData, error: confirmErr } = await supabase.rpc('confirm_door_attendance', {
       p_ref_code: refCode.trim(),
-      p_dept_code: 'CLN',
+      p_branch_code: branchParam,
     });
-
     setLoading(false);
 
-    if (error || !data || data.length === 0 || !data[0].success) {
-      setErrorMsg(t.errGeneric);
+    if (confirmErr) {
+      setErrorMsg(confirmErr.message);
       return;
     }
-
-    setVisitClosed(false);
-    setVisitToken(data[0].visit_qr_token);
+    const cRow = Array.isArray(confirmData) ? confirmData[0] : confirmData;
+    if (!cRow || !cRow.success) {
+      setErrorMsg(`Attendance failed: ${cRow?.error_code || 'ERROR'}`);
+      return;
+    }
+    localStorage.setItem('goticket_visit_token', cRow.visit_qr_token);
+    setActiveToken(cRow.visit_qr_token);
   };
 
   const handleP2Reentry = async () => {
-    if (!visitToken || !liveData) return;
-    setReentering(true);
+    if (!activeToken || !ticket) return;
+    setLoading(true);
     await supabase.rpc('request_p2_reentry', {
-      p_token: visitToken,
-      p_ticket_id: liveData.ticket_id,
+      p_token: activeToken,
+      p_ticket_id: ticket.ticket_id,
     });
-        await fetchLiveEwt(visitToken);
-    setReentering(false);
+    await fetchLiveTicket(activeToken);
+    setLoading(false);
   };
 
-  const resetAll = () => {
-    setVisitToken(null);
-    setLiveData(null);
-    setVerifiedSlot(null);
-    setVisitClosed(false);
-    setRefCode('');
-    setErrorMsg(null);
+  const handleCopyCaregiverLink = () => {
+    if (!activeToken) return;
+    const shareUrl = `${window.location.origin}/?token=${activeToken}`;
+    navigator.clipboard.writeText(shareUrl);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2500);
   };
 
-  const getStatusLabel = (status: string) => {
-    if (status === 'IN_CONSULTATION') return t.statusInConsult;
-    if (status === 'CALLED') return t.statusCalled;
-    if (status === 'SOFT_HOLD') return t.statusSoftHold;
-    if (status === 'REINSERTED_P2') return t.statusReinsertedP2;
-    if (status === 'PHARMACY_WAITING') return t.statusPharmacy;
-    return t.statusWaiting;
-  };
+  const primaryHex = ticket?.brand_primary_hex || '#0F2C59';
+  const accentHex = ticket?.brand_accent_hex || '#0D9488';
 
-  const holdMins = Math.floor(holdSecsLeft / 60);
-  const holdRemSecs = String(holdSecsLeft % 60).padStart(2, '0');
+  const stages = [
+    { order: 1, code: 'REG', label: t.stage1 },
+    { order: 2, code: 'CLN', label: t.stage2 },
+    { order: 3, code: 'PHM', label: t.stage3 },
+  ];
 
   return (
-    <main className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      <header className="bg-[#0F2C59] text-white shadow-md">
-        <div className="max-w-xl mx-auto px-4 py-4 flex items-center justify-between gap-3">
+    <main className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center p-4 sm:p-6">
+      <div className="w-full max-w-lg rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden">
+        {/* White-Label Header + Bilingual Toggle */}
+        <div
+          className="px-6 py-5 text-white flex items-center justify-between"
+          style={{ backgroundColor: primaryHex }}
+        >
           <div>
-            <p className="text-xs uppercase tracking-wider text-teal-300 font-semibold">
-              {t.ministryBadge}
+            <p className="text-xs uppercase tracking-widest opacity-80">
+              {ticket?.org_name || 'GoTicket Enterprise'}
             </p>
-            <h1 className="text-lg sm:text-xl font-bold leading-tight">{t.hospitalName}</h1>
+            <h1 className="text-lg font-bold">
+              {ticket?.branch_name || `Branch ${branchParam}`}
+            </h1>
+            <p className="text-[11px] opacity-80">{t.subtitle}</p>
           </div>
-
           <button
             type="button"
-            onClick={() => setLang(lang === 'bm' ? 'en' : 'bm')}
-            className="shrink-0 bg-teal-600 hover:bg-teal-500 text-white font-bold px-3.5 py-2 rounded-lg text-sm border border-teal-400 transition"
+            onClick={() => setLang(lang === 'en' ? 'bm' : 'en')}
+            className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold tracking-wider transition"
           >
-            {lang === 'bm' ? 'BM | EN' : 'EN | BM'}
+            {lang === 'en' ? 'BM | EN' : 'EN | BM'}
           </button>
         </div>
-      </header>
 
-      <div className="flex-1 max-w-xl w-full mx-auto px-4 py-6">
-        <div className="mb-5">
-          <h2 className="text-2xl font-extrabold text-[#0F2C59]">{t.systemTitle}</h2>
-          <p className="text-slate-600 text-base mt-1">{t.subtitle}</p>
-        </div>
-
-        {visitClosed ? (
-          <section className="bg-white rounded-2xl shadow-sm border-2 border-emerald-600 p-6 text-center space-y-4">
-            <h3 className="text-2xl font-extrabold text-emerald-800">{t.visitCompletedTitle}</h3>
-            <p className="text-slate-600 text-base">{t.visitCompletedDesc}</p>
-            <button
-              type="button"
-              onClick={resetAll}
-              className="w-full bg-[#0F2C59] text-white font-bold py-3.5 rounded-xl text-base"
-            >
-              {t.newCheckInBtn}
-            </button>
-          </section>
-        ) : !verifiedSlot ? (
-          <>
-            <form
-              onSubmit={handleVerifySlot}
-              className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5"
-            >
-              <div>
-                <label htmlFor="refCode" className="block text-base font-bold text-slate-800 mb-2">
-                  {t.refCodeLabel}
-                </label>
-                <input
-                  id="refCode"
-                  type="text"
-                  value={refCode}
-                  onChange={(e) => setRefCode(e.target.value)}
-                  placeholder={t.refCodePlaceholder}
-                  className="w-full text-xl font-mono uppercase tracking-wider px-4 py-3.5 rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none"
-                  required
-                />
-              </div>
-
-              {errorMsg && (
-                <div
-                  role="alert"
-                  className="bg-red-50 border-l-4 border-red-600 text-red-800 p-4 rounded-r-xl text-base font-medium space-y-3"
-                >
-                  <p>{errorMsg}</p>
-                  {earlySlotInfo && (
-                    <button
-                      type="button"
-                      onClick={() => downloadCalendarReminder(earlySlotInfo.ref, earlySlotInfo.slot)}
-                      className="w-full bg-[#0F2C59] hover:bg-blue-950 text-white font-bold py-2.5 px-3 rounded-lg text-xs transition"
-                    >
-                      📅 {t.addCalendarBtn}
-                    </button>
-                  )}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full bg-[#0F2C59] hover:bg-blue-950 disabled:opacity-50 text-white text-lg font-bold py-4 rounded-xl shadow transition"
-              >
-                {loading ? t.checkingIn : t.verifySlotBtn}
-              </button>
-
-              <div className="bg-teal-50 border border-teal-200 rounded-xl p-4 space-y-1.5 text-sm text-teal-950">
-                <p className="font-semibold">• {t.gateRuleNote}</p>
-                <p>• {t.privacyNote}</p>
-              </div>
-            </form>
-
-            {localHistory.length > 0 && (
-              <div className="mt-6 bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-extrabold text-[#0F2C59]">{t.historyHeading}</h3>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      localStorage.removeItem('shqs_device_history');
-                      setLocalHistory([]);
-                    }}
-                    className="text-xs text-red-600 hover:underline font-semibold"
-                  >
-                    {t.clearHistoryBtn}
-                  </button>
-                </div>
-                <div className="divide-y divide-slate-100 text-xs">
-                  {localHistory.map((item, idx) => (
-                    <div key={`${item.ref}-${idx}`} className="py-2.5 flex items-center justify-between">
-                      <div>
-                        <p className="font-bold font-mono text-slate-900">
-                          {item.ref} • {item.ticket}
-                        </p>
-                        <p className="text-slate-500">{item.date}</p>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {item.greenPass && (
-                          <span className="bg-emerald-100 text-emerald-900 font-bold px-2 py-0.5 rounded">
-                            GREEN-PASS
-                          </span>
-                        )}
-                        <span className="bg-slate-100 text-slate-700 font-bold px-2 py-0.5 rounded">
-                          ✓ {t.receiptCompletedBadge}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>          
-        ) : !visitToken || !liveData ? (
-          <section className="bg-white rounded-2xl shadow-sm border-2 border-teal-600 p-6 space-y-5 text-center">
-            <div className="inline-block bg-emerald-100 text-emerald-900 font-bold px-3.5 py-1.5 rounded-full text-xs">
-              ✓ {t.slotVerifiedBadge} • {refCode.trim().toUpperCase()}
-            </div>
-
-            <h3 className="text-xl font-extrabold text-[#0F2C59]">{t.doorGateTitle}</h3>
-            <p className="text-slate-600 text-base leading-relaxed">{t.doorGateDesc}</p>
-
-            <DoorQrScanner
-              onValidScan={handleConfirmDoorAttendance}
-              openLabel={t.openCameraBtn}
-              stopLabel={t.stopCameraBtn}
-              invalidQrMsg={t.invalidDoorQrErr}
-              cameraDeniedMsg={t.cameraDeniedErr}
-            />
-
-            <div className="pt-2 border-t border-slate-200 space-y-2">
+        {/* VIEW 1: HYBRID CHECK-IN (WALK-IN OR APPOINTMENT) */}
+        {!ticket ? (
+          <div className="p-6 space-y-6">
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-950 border border-slate-800">
               <button
                 type="button"
-                disabled={loading}
-                onClick={handleConfirmDoorAttendance}
-                className="w-full bg-teal-700 hover:bg-teal-600 text-white font-bold py-3 rounded-xl text-sm transition"
+                onClick={() => {
+                  setMode('WALK_IN');
+                  setErrorMsg(null);
+                }}
+                className={`py-2.5 rounded-xl text-xs font-semibold transition ${
+                  mode === 'WALK_IN' ? 'bg-teal-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
               >
-                {t.doorGateSimulateBtn}
+                {t.walkinTab}
               </button>
               <button
                 type="button"
-                onClick={resetAll}
-                className="w-full text-slate-500 hover:text-slate-800 text-xs font-semibold py-1"
+                onClick={() => {
+                  setMode('APPOINTMENT');
+                  setErrorMsg(null);
+                }}
+                className={`py-2.5 rounded-xl text-xs font-semibold transition ${
+                  mode === 'APPOINTMENT' ? 'bg-teal-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
               >
-                {t.newCheckInBtn}
+                {t.apptTab}
               </button>
             </div>
-          </section>
-        ) : (
-          <section className="space-y-4">
-            {/* Consecutive No-Show Avalanche Banner (TC-FUNC-05) */}
-            {liveData.has_avalanche_alert && (
-              <div
-                role="alert"
-                className="bg-amber-500 text-slate-950 p-4 rounded-2xl shadow font-extrabold text-sm border-2 border-amber-700"
-              >
-                ⚡ {t.avalancheBannerText}
-              </div>
-            )}
 
-            {/* Emergency Delay Banner (TC-FUNC-03) */}
-            {liveData.has_active_emergency && (
-              <div
-                role="alert"
-                className="bg-red-600 text-white p-4 rounded-2xl shadow font-bold text-sm"
-              >
-                {t.emergencyBannerText}
-              </div>
-            )}
-
-            {/* 2–3 Turns Away Approaching Banner */}
-            {liveData.patients_ahead >= 1 &&
-              liveData.patients_ahead <= 3 &&
-              liveData.status === 'WAITING' && (
-                <div className="bg-teal-700 text-white p-3.5 rounded-2xl shadow font-bold text-sm">
-                  🔔 {t.turnNearBannerText}
-                </div>
-              )}
-
-            {/* 15-Minute SOFT_HOLD Grace Window & One-Time Re-Entry Card (TC-FUNC-04) */}
-            {liveData.status === 'SOFT_HOLD' && (
-              <div className="bg-amber-50 border-2 border-amber-500 rounded-2xl p-5 space-y-3 text-center shadow">
-                <h3 className="text-lg font-extrabold text-amber-950">{t.softHoldTitle}</h3>
-                <div className="text-4xl font-mono font-black text-red-700">
-                  {holdMins}:{holdRemSecs}
-                </div>
-                <p className="text-sm text-amber-900">{t.softHoldDesc}</p>
-                {liveData.reentry_count === 0 && holdSecsLeft > 0 && (
-                  <button
-                    type="button"
-                    disabled={reentering}
-                    onClick={handleP2Reentry}
-                    className="w-full bg-[#0F2C59] hover:bg-blue-950 text-white font-bold py-3.5 rounded-xl text-base shadow transition"
-                  >
-                    {reentering ? t.reenteringBtn : t.reenterQueueBtn}
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="bg-white rounded-2xl shadow-md border-2 border-teal-600 overflow-hidden">
-              <div className="bg-teal-700 text-white px-5 py-3 flex items-center justify-between">
-                <span className="text-sm font-bold uppercase tracking-wider">
-                  {lang === 'bm' ? liveData.dept_name_bm : liveData.dept_name_en}
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold px-2.5 py-1 rounded-full ${
-                    wsStatus === 'LIVE'
-                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-500'
-                      : wsStatus === 'CONNECTING'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-500'
-                      : 'bg-red-950 text-red-300 border border-red-500'
-                  }`}
-                >
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      wsStatus === 'LIVE'
-                        ? 'bg-emerald-400 animate-pulse'
-                        : wsStatus === 'CONNECTING'
-                        ? 'bg-amber-400 animate-ping'
-                        : 'bg-red-400'
-                    }`}
+            {mode === 'WALK_IN' ? (
+              <div className="space-y-4">
+                <label className="flex items-start gap-3 p-3.5 rounded-2xl bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isPriorityReq}
+                    onChange={(e) => setIsPriorityReq(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-700 text-teal-500 focus:ring-teal-500"
                   />
-                  {wsStatus} • {liveData.appointment_ref_code}
-                </span>
+                  <span className="text-xs text-slate-300 leading-relaxed">{t.priorityCheck}</span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleJoinWalkIn}
+                  className="w-full py-3.5 rounded-2xl font-semibold text-sm text-white shadow-lg transition disabled:opacity-50"
+                  style={{ backgroundColor: accentHex }}
+                >
+                  {loading ? '...' : t.joinWalkinBtn}
+                </button>
               </div>
-
-              <div className="p-6 text-center space-y-5">
-                <div className="grid grid-cols-2 gap-2 text-xs font-bold">
-                  <div
-                    className={`py-2 rounded-lg ${
-                      liveData.dept_code === 'CLN'
-                        ? 'bg-[#0F2C59] text-white'
-                        : 'bg-emerald-100 text-emerald-900'
-                    }`}
-                  >
-                    1. {lang === 'bm' ? 'Klinik Pakar' : 'Specialist Clinic'}
-                  </div>
-                  <div
-                    className={`py-2 rounded-lg ${
-                      liveData.dept_code === 'PHM'
-                        ? 'bg-[#0F2C59] text-white'
-                        : 'bg-slate-100 text-slate-500'
-                    }`}
-                  >
-                    2. {lang === 'bm' ? 'Farmasi' : 'Pharmacy'}
-                  </div>
-                </div>
-
+            ) : (
+              <form onSubmit={handleAppointmentCheckIn} className="space-y-4">
                 <div>
-                  <p className="text-xs uppercase font-bold text-slate-500">{t.ticketHeading}</p>
-                  <div className="text-6xl font-black tracking-tight text-[#0F2C59] mt-1">
-                    {liveData.ticket_no}
-                  </div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    {t.apptLabel}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={refCode}
+                    onChange={(e) => setRefCode(e.target.value)}
+                    placeholder={t.apptPlaceholder}
+                    className="w-full rounded-2xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm text-white uppercase focus:outline-none focus:border-teal-500"
+                  />
                 </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3.5 rounded-2xl font-semibold text-sm text-white shadow-lg transition disabled:opacity-50"
+                  style={{ backgroundColor: accentHex }}
+                >
+                  {loading ? '...' : t.verifyApptBtn}
+                </button>
+              </form>
+            )}
 
-                                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <span
-                    className={`inline-block font-bold px-4 py-1.5 rounded-full text-sm ${
-                      liveData.status === 'IN_CONSULTATION'
-                        ? 'bg-emerald-600 text-white'
-                        : liveData.status === 'SOFT_HOLD'
-                        ? 'bg-red-600 text-white'
-                        : 'bg-amber-100 text-amber-900'
-                    }`}
-                  >
-                    {getStatusLabel(liveData.status)}
+            {errorMsg && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300">
+                {errorMsg}
+              </div>
+            )}
+
+            <div className="pt-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
+              <Link href={`/kiosk?branch=${branchParam}`} className="hover:text-teal-400 transition">
+                Door QR Kiosk →
+              </Link>
+              <Link href="/login" className="hover:text-teal-400 transition">
+                Staff / Admin Portal →
+              </Link>
+            </div>
+          </div>
+        ) : (
+          /* VIEW 2: LIVE 3-STAGE QUEUE & EWT TRACKER */
+          <div className="p-6 space-y-5">
+            {ticket.has_active_emergency && (
+              <div className="rounded-2xl bg-amber-500/15 border border-amber-500/40 p-3 text-xs text-amber-200">
+                ⚠️ {t.emergencyBanner}
+              </div>
+            )}
+
+            {ticket.has_avalanche_alert && (
+              <div className="rounded-2xl bg-sky-500/15 border border-sky-500/40 p-3 text-xs text-sky-200">
+                ⚡ {t.avalancheBanner}
+              </div>
+            )}
+
+            {/* Ticket Number + Commercial Badges */}
+            <div className="rounded-2xl bg-slate-950 border border-slate-800 p-5 text-center space-y-2">
+              <p className="text-xs uppercase tracking-widest text-slate-400">
+                {lang === 'bm' ? ticket.dept_name_bm : ticket.dept_name_en}
+              </p>
+              <div className="text-5xl font-black tracking-tight text-white">{ticket.ticket_no}</div>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                  {ticket.status.replace('_', ' ')}
+                </span>
+                {ticket.room_name && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                    {ticket.room_name}
                   </span>
-
-                  {liveData.reentry_count >= 1 && (
-                    <span className="inline-block bg-purple-100 text-purple-900 font-bold px-3 py-1.5 rounded-full text-xs">
-                      {t.reentryUsedBadge}
-                    </span>
-                  )}
-                </div>
-
-                {liveData.room_name && (
-                  <div className="bg-emerald-50 border border-emerald-300 text-emerald-950 font-extrabold py-2 px-4 rounded-xl text-base">
-                    {t.roomAssignedLabel}: {liveData.room_name}
-                  </div>
                 )}
-
-                <div className="grid grid-cols-2 gap-3 text-left">
-                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-                    <p className="text-xs text-slate-500 font-semibold">{t.patientsAheadLabel}</p>
-                    <p className="text-2xl font-black text-[#0F2C59] mt-0.5">
-                      {liveData.patients_ahead}
-                    </p>
-                  </div>
-
-                  <div className="bg-teal-50 p-3.5 rounded-xl border border-teal-200">
-                    <p className="text-xs text-teal-800 font-semibold">{t.stageEwtLabel}</p>
-                    <p className="text-2xl font-black text-teal-900 mt-0.5">
-                      ~{liveData.ewt_stage_mins} {t.minsUnit}
-                    </p>
-                  </div>
-
-                  {liveData.dept_code === 'CLN' && (
-                    <>
-                      <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-                        <p className="text-xs text-slate-500 font-semibold">{t.pharmacyEwtLabel}</p>
-                        <p className="text-lg font-extrabold text-slate-800 mt-0.5">
-                          ~{liveData.ewt_pharmacy_mins} {t.minsUnit}
-                        </p>
-                      </div>
-                      <div className="bg-blue-50 p-3.5 rounded-xl border border-blue-200">
-                        <p className="text-xs text-blue-900 font-semibold">{t.totalEwtLabel}</p>
-                        <p className="text-lg font-extrabold text-[#0F2C59] mt-0.5">
-                          ~{liveData.ewt_total_mins} {t.minsUnit}
-                        </p>
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                {/* Statutory Billing Triage: GREEN-PASS vs. External KKM Payment Deep-Link (TC-FUNC-06) */}
-                {liveData.green_pass_verified ? (
-                  <div className="bg-emerald-50 border-2 border-emerald-600 rounded-2xl p-4 text-left space-y-1">
-                    <p className="text-sm font-extrabold text-emerald-900">
-                      ✓ {t.greenPassBadgeTitle}
-                    </p>
-                    <p className="text-xs text-emerald-800 leading-relaxed">
-                      {t.greenPassBadgeDesc}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="bg-slate-50 border border-slate-300 rounded-2xl p-4 text-left space-y-2.5">
-                    <div>
-                      <p className="text-sm font-extrabold text-[#0F2C59]">{t.payExternalTitle}</p>
-                      <p className="text-xs text-slate-600 mt-0.5">{t.payExternalDesc}</p>
-                    </div>
-                    <a
-                      href={`https://anm.gov.my{encodeURIComponent(
-                        liveData.appointment_ref_code
-                      )}&facility=HSAJB`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="block w-full text-center bg-[#0F2C59] hover:bg-blue-950 text-white font-bold py-2.5 px-3 rounded-xl text-xs transition"
-                    >
-                      {t.payExternalBtn}
-                    </a>
-                  </div>
+                {ticket.is_priority && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-purple-500/15 text-purple-300 border border-purple-500/30">
+                    ★ {t.priorityBadge}
+                  </span>
                 )}
-
-                <button
-                  type="button"
-                  onClick={handleShareCaregiverLink}
-                  className="w-full font-bold py-2.5 rounded-xl text-xs border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[#0F2C59] transition"
-                >
-                  {copiedShare ? `✓ ${t.shareCopiedToast}` : `🔗 ${t.shareCaregiverBtn}`}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={enableBrowserAlerts}
-                  className={`w-full font-bold py-2.5 rounded-xl text-xs border transition ${
-                    alertsEnabled
-                      ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
-                      : 'bg-amber-50 border-amber-400 text-amber-950 hover:bg-amber-100'
-                  }`}
-                >
-                  {alertsEnabled ? `✓ ${t.alertsEnabledBadge}` : `🔔 ${t.enableAlertsBtn}`}
-                </button>
-
-                <p className="text-xs text-slate-600 bg-slate-100 p-3 rounded-lg">
-                  {t.emergencyDisclaimer}
-                </p>
-
-                <button
-                  type="button"
-                  onClick={resetAll}
-                  className="w-full border-2 border-slate-300 hover:bg-slate-100 text-slate-700 font-bold py-3 rounded-xl text-sm transition"
-                >
-                  {t.newCheckInBtn}
-                </button>
+                {ticket.panel_verified && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                    ✓ {t.panelBadge}
+                  </span>
+                )}
               </div>
             </div>
-          </section>
+
+            {/* 3-Stage Progress Bar (REG -> CLN -> PHM) */}
+            <div className="grid grid-cols-3 gap-2">
+              {stages.map((st) => {
+                const isDone = st.order < ticket.stage_order;
+                const isCurrent = st.order === ticket.stage_order;
+                return (
+                  <div
+                    key={st.code}
+                    className={`p-2.5 rounded-xl border text-center transition ${
+                      isCurrent
+                        ? 'bg-teal-600/20 border-teal-500 text-white'
+                        : isDone
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-500'
+                    }`}
+                  >
+                    <p className="text-[10px] font-bold uppercase">
+                      {isDone ? '✓ ' : `${st.order}. `}
+                      {st.code}
+                    </p>
+                    <p className="text-xs font-medium truncate mt-0.5">{st.label}</p>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Live Stage & Total EWT Metrics */}
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="rounded-2xl bg-slate-950 border border-slate-800 p-3 text-center">
+                <p className="text-[11px] text-slate-400">{t.aheadLabel}</p>
+                <p className="text-xl font-bold text-white mt-0.5">{ticket.patients_ahead}</p>
+              </div>
+              <div className="rounded-2xl bg-slate-950 border border-slate-800 p-3 text-center">
+                <p className="text-[11px] text-slate-400">{t.stageEwt}</p>
+                <p className="text-xl font-bold text-teal-400 mt-0.5">
+                  ~{ticket.ewt_stage_mins} <span className="text-xs font-normal">{t.mins}</span>
+                </p>
+              </div>
+              <div className="rounded-2xl bg-slate-950 border border-slate-800 p-3 text-center">
+                <p className="text-[11px] text-slate-400">{t.totalEwt}</p>
+                <p className="text-xl font-bold text-white mt-0.5">
+                  ~{ticket.ewt_total_mins} <span className="text-xs font-normal">{t.mins}</span>
+                </p>
+              </div>
+            </div>
+
+            {/* 15-Minute SOFT_HOLD Grace Re-Entry Card */}
+            {ticket.status === 'SOFT_HOLD' && ticket.reentry_count === 0 && (
+              <div className="rounded-2xl bg-rose-500/15 border border-rose-500/40 p-4 space-y-3">
+                <p className="text-sm font-bold text-rose-200">{t.softHoldTitle}</p>
+                <p className="text-xs text-rose-300">{t.softHoldDesc}</p>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleP2Reentry}
+                  className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white transition"
+                >
+                  {t.rejoinBtn}
+                </button>
+              </div>
+            )}
+
+            {/* Caregiver Share & Exit Actions */}
+            <div className="pt-2 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyCaregiverLink}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition"
+              >
+                {copiedLink ? t.copied : t.shareBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.removeItem('goticket_visit_token');
+                  setActiveToken(null);
+                  setTicket(null);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-400 transition"
+              >
+                {t.leaveBtn}
+              </button>
+            </div>
+          </div>
         )}
       </div>
-      <footer className="max-w-xl w-full mx-auto px-4 py-4 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
-        <span>SHQS • PDPA 2010 Zero-PII</span>
-        <div className="flex items-center gap-3">
-          <Link href="/kiosk" className="hover:text-[#0F2C59] font-semibold">
-            Door Kiosk
-          </Link>
-          <span>•</span>
-          <Link href="/login" className="hover:text-[#0F2C59] font-semibold">
-            Staff Portal
-          </Link>
-        </div>
-      </footer>
     </main>
   );
 }
-
 export default function HomePage() {
   return (
-    <Suspense fallback={<div className="p-6 text-center text-slate-600">Loading SHQS...</div>}>
-      <PatientCheckInContent />
+    <Suspense fallback={<div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-xs">Loading GoTicket...</div>}>
+      <HomeContent />
     </Suspense>
   );
 }

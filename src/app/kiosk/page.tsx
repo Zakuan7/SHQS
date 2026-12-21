@@ -1,75 +1,161 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import Link from 'next/link';
 import { QRCodeSVG } from 'qrcode.react';
-import { Language, translations } from '@/lib/i18n';
+import { supabase } from '@/lib/supabase';
 
-export default function ClinicDoorKioskPage() {
-  const [lang, setLang] = useState<Language>('bm');
-  const [qrUrl, setQrUrl] = useState<string>('');
-  const [secondsLeft, setSecondsLeft] = useState<number>(300);
+interface BranchInfo {
+  branch_code: string;
+  branch_name: string;
+  city: string | null;
+  organizations: {
+    org_name: string;
+    brand_primary_hex: string;
+    brand_accent_hex: string;
+  } | null;
+}
 
-  const t = translations[lang];
+function ClinicDoorKioskContent() {
+  const searchParams = useSearchParams();
+  const branchParam = (searchParams.get('branch') || 'KS-SETIA').toUpperCase();
+
+  const [branchInfo, setBranchInfo] = useState<BranchInfo | null>(null);
+  const [timeBucket, setTimeBucket] = useState<number>(() => Math.floor(Date.now() / 60000));
+  const [secondsLeft, setSecondsLeft] = useState<number>(60);
+  const [origin, setOrigin] = useState<string>('');
 
   useEffect(() => {
-    const updateTimeGatedQr = () => {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const windowSec = 300; // 5-minute rolling time gate
-      const timeBucket = Math.floor(nowSec / windowSec);
-      const remaining = windowSec - (nowSec % windowSec);
+    setOrigin(window.location.origin);
 
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-      setQrUrl(`${origin}/?dept=CLN&gate=${timeBucket}`);
-      setSecondsLeft(remaining);
+    const fetchBranch = async () => {
+      const { data } = await supabase
+        .from('branches')
+        .select('branch_code, branch_name, city, organizations(org_name, brand_primary_hex, brand_accent_hex)')
+        .eq('branch_code', branchParam)
+        .eq('is_open', true)
+        .single();
+
+      if (data) setBranchInfo(data as unknown as BranchInfo);
     };
 
-    updateTimeGatedQr();
-    const timer = setInterval(updateTimeGatedQr, 1000);
+    fetchBranch();
+  }, [branchParam]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      setTimeBucket(Math.floor(nowSec / 60));
+      setSecondsLeft(60 - (nowSec % 60));
+    }, 1000);
     return () => clearInterval(timer);
   }, []);
 
-  const mins = Math.floor(secondsLeft / 60);
-  const secs = String(secondsLeft % 60).padStart(2, '0');
+  const checkInPath = `/?branch=${encodeURIComponent(branchParam)}&gate=${timeBucket}`;
+  const fullScanUrl = origin ? `${origin}${checkInPath}` : `http://localhost:3000${checkInPath}`;
+
+  const primaryHex = branchInfo?.organizations?.brand_primary_hex || '#0F2C59';
+  const accentHex = branchInfo?.organizations?.brand_accent_hex || '#0D9488';
 
   return (
-    <main className="min-h-screen bg-[#0F2C59] text-white flex flex-col justify-between p-6">
-      <header className="max-w-3xl w-full mx-auto flex items-center justify-between border-b border-blue-800 pb-4">
-        <div>
-          <p className="text-xs uppercase tracking-widest text-teal-300 font-bold">
-            {t.ministryBadge}
-          </p>
-          <h1 className="text-2xl font-extrabold">{t.hospitalName}</h1>
-        </div>
-        <button
-          type="button"
-          onClick={() => setLang(lang === 'bm' ? 'en' : 'bm')}
-          className="bg-teal-600 hover:bg-teal-500 text-white font-bold px-4 py-2 rounded-lg text-sm border border-teal-400"
+    <main className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-6">
+      <div className="w-full max-w-lg rounded-3xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden">
+        {/* White-Label Top Banner */}
+        <div
+          className="px-6 py-5 text-white flex items-center justify-between"
+          style={{ backgroundColor: primaryHex }}
         >
-          {lang === 'bm' ? 'BM | EN' : 'EN | BM'}
-        </button>
-      </header>
-
-      <section className="max-w-xl w-full mx-auto bg-white text-slate-900 rounded-3xl shadow-2xl p-8 text-center space-y-6 my-8">
-        <div>
-          <span className="inline-block bg-teal-100 text-teal-900 text-xs font-bold uppercase px-3 py-1 rounded-full mb-2">
-            Klinik Pakar Perubatan (CLN)
+          <div>
+            <p className="text-xs uppercase tracking-widest opacity-80">
+              {branchInfo?.organizations?.org_name || 'GoTicket Enterprise'}
+            </p>
+            <h1 className="text-xl font-bold mt-0.5">
+              {branchInfo?.branch_name || `Branch ${branchParam}`}
+            </h1>
+          </div>
+          <span
+            className="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider"
+            style={{ backgroundColor: accentHex }}
+          >
+            {branchParam}
           </span>
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0F2C59]">{t.kioskTitle}</h2>
-          <p className="text-slate-600 mt-2 text-base">{t.kioskSubtitle}</p>
         </div>
 
-        <div className="inline-flex p-5 bg-white border-4 border-[#0F2C59] rounded-2xl shadow-inner">
-          {qrUrl && <QRCodeSVG value={qrUrl} size={240} level="H" />}
-        </div>
+        <div className="p-8 text-center space-y-6">
+          <div className="space-y-1">
+            <h2 className="text-lg font-semibold text-white">
+              Imbas untuk Sertai Giliran / Scan to Join Queue
+            </h2>
+            <p className="text-xs text-slate-400">
+              Walk-In & Appointment Check-In • Tiada Muat Turun Aplikasi • Zero App Download
+            </p>
+          </div>
 
-        <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl py-3 px-4 font-semibold text-sm">
-          {t.kioskGateBadge} — <span className="font-mono font-bold">{mins}:{secs}</span>
-        </div>
-      </section>
+          {/* Local Instant SVG QR Code (Zero External API Dependency) */}
+          <div className="inline-flex flex-col items-center p-5 bg-white rounded-2xl shadow-lg">
+            <QRCodeSVG
+              value={fullScanUrl}
+              size={230}
+              level="M"
+              bgColor="#FFFFFF"
+              fgColor="#0F172A"
+            />
+            <span className="mt-2 font-mono text-[10px] text-slate-500">
+              {branchParam} • GATE #{timeBucket}
+            </span>
+          </div>
 
-      <footer className="text-center text-xs text-blue-200">
-        SHQS Time-Gated Physical Presence Kiosk • Zero PII Stored
-      </footer>
+          <div className="space-y-2">
+            <div className="flex items-center justify-center gap-2 text-xs text-slate-400">
+              <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span>Dynamic QR refreshes in {secondsLeft}s (Anti-Remote Gate)</span>
+            </div>
+
+            {/* Branch Switcher for Multi-Branch Enterprise Testing */}
+            <div className="flex items-center justify-center gap-2 pt-2">
+              <Link
+                href="/kiosk?branch=KS-SETIA"
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                  branchParam === 'KS-SETIA'
+                    ? 'bg-teal-600/20 border-teal-500 text-teal-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+              >
+                KS-SETIA (Setia Alam)
+              </Link>
+              <Link
+                href="/kiosk?branch=KS-SUBANG"
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                  branchParam === 'KS-SUBANG'
+                    ? 'bg-teal-600/20 border-teal-500 text-teal-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+              >
+                KS-SUBANG (SS15)
+              </Link>
+            </div>
+          </div>
+
+          {/* 1-Click Laptop/Demo Simulation Link */}
+          <div className="pt-4 border-t border-slate-800">
+            <Link
+              href={checkInPath}
+              className="inline-flex items-center justify-center w-full py-3 px-4 rounded-xl bg-teal-600 hover:bg-teal-500 text-sm font-semibold text-white transition"
+            >
+              Simulate Scanning This Branch QR →
+            </Link>
+          </div>
+        </div>
+      </div>
     </main>
   );
 }
+export default function ClinicDoorKioskPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-xs">Loading Kiosk...</div>}>
+      <ClinicDoorKioskContent />
+    </Suspense>
+  );
+}
+
